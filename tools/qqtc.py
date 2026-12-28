@@ -391,7 +391,13 @@ def unpack(tarball: Path, dest: Path) -> None:
 def build(name: str, out: Path, spec_dir: Path = SPEC_DIR) -> dict:
     spec = load_spec(name, spec_dir)
     out.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix=f"qqtc-{name}-"))
+    # The same work path on every machine: compilers embed source and build paths in what they
+    # write (debug info, sysconfig data), so a random temp dir alone makes two builds differ.
+    work = Path(tempfile.gettempdir()) / f"qqtc-build-{name}"
+    if work.is_symlink() or work.is_file():
+        work.unlink()
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(mode=0o700)
     sources, scratch, prefix = work / "sources", work / "work", work / "prefix"
     scratch.mkdir()
     prefix.mkdir()
