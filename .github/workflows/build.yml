@@ -132,7 +132,9 @@ jobs:
           exit "$status"
 
   publish:
-    needs: [plan, build]
+    # reproduce is a need: a toolchain declared deterministic whose second build differs is never
+    # staged (V1-TCH-01). The others report differences there and do not block.
+    needs: [plan, build, reproduce]
     # Only main is ever staged, so every staged artifact was built from a commit on main.
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     strategy:

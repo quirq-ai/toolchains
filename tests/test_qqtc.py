@@ -5,6 +5,7 @@ import io
 import json
 import sys
 import tarfile
+import tempfile
 import textwrap
 from pathlib import Path
 
@@ -455,6 +456,19 @@ def test_build_sets_source_date_epoch(tmp_path, fake_download):
     root = tmp_path / "root"
     qqtc.unpack(tmp_path / "out" / "demo-1.2.3-r1-linux-x86_64.tar.gz", root)
     assert (root / "share" / "epoch").read_text().strip() == str(qqtc.PACK_EPOCH)
+
+
+def test_build_uses_the_same_work_path_every_time(tmp_path, fake_download):
+    # Compilers embed build paths, so a random work dir would make two builds differ (V1-TCH-01).
+    d = tmp_path / "toolchains"
+    write_spec(d, script=BUILD_SH + 'echo "$QQ_PREFIX" > "$QQ_PREFIX/share/prefix"\n')
+    seen = []
+    for run in ("one", "two"):
+        qqtc.build("demo", tmp_path / run, d)
+        root = tmp_path / f"root-{run}"
+        qqtc.unpack(tmp_path / run / "demo-1.2.3-r1-linux-x86_64.tar.gz", root)
+        seen.append((root / "share" / "prefix").read_text().strip())
+    assert seen[0] == seen[1] == str(Path(tempfile.gettempdir()) / "qqtc-build-demo" / "prefix")
 
 
 def test_reproduce_matches_a_deterministic_build(spec_dir, tmp_path, fake_download, capsys):
