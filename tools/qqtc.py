@@ -11,7 +11,9 @@ Standard library only, so it runs on a bare runner or a fresh machine.
     qqtc smoke NAME ROOT               run NAME's smoke commands in an unpacked toolchain
     qqtc consumers NAME ROOT --work W  build NAME's pinned consumer repos with the toolchain
     qqtc promote NAME --record FILE    record a staged build as NAME's promoted pin
-    qqtc promoted-changed --base FILE  print the promoted entries that differ from FILE, as JSON
+    qqtc promoted-changed [--base FILE]
+                                       print the promoted entries that differ from FILE, as JSON
+                                       (no base: every pin, even while its spec is a revision ahead)
     qqtc reproduce NAME --against DIR --out DIR
                                        build NAME again and compare it with an earlier build
     qqtc diff A.tar.gz B.tar.gz        list the entries that differ between two toolchain tarballs
@@ -287,11 +289,19 @@ def promote(record: dict, path: Path = PROMOTED, spec_dir: Path = SPEC_DIR, cfg:
 
 
 def promoted_changed(base: Path | None, path: Path = PROMOTED, spec_dir: Path = SPEC_DIR) -> list[dict]:
-    """Entries that are new or different compared with base (an older promoted.toml, or None)."""
+    """Entries that are new or different compared with base (an older promoted.toml, or None).
+
+    With a base (the promotion gate), a changed entry must match its spec as it is now. With no
+    base (a roller listing every promoted pin), the spec may already be ahead of what is promoted,
+    for example a revision bump whose build is not promoted yet, so the pins are listed as they
+    are and not checked against the spec.
+    """
     cfg = load_repo_config()
     now = load_promoted(path, cfg, spec_dir)
     before = load_promoted(base, cfg, spec_dir) if base and base.exists() and base.stat().st_size else {}
     changed = [e for n, e in sorted(now.items()) if before.get(n) != e]
+    if base is None:
+        return changed
     for e in changed:
         spec = load_spec(e["name"], spec_dir)["toolchain"]
         for k in ("version", "revision", "platform"):

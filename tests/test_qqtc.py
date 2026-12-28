@@ -384,8 +384,41 @@ def test_promoted_changed_rejects_a_pin_that_disagrees_with_its_spec(spec_dir, t
     now = tmp_path / "now.toml"
     qqtc.promote(staged_record(), now, spec_dir, REPO_CFG)
     now.write_text(now.read_text().replace('version = "1.2.3"', 'version = "1.2.2"'))
+    base = tmp_path / "base.toml"
+    base.write_text("")
     with pytest.raises(qqtc.SpecError, match="does not match its spec"):
-        qqtc.promoted_changed(None, now, spec_dir)
+        qqtc.promoted_changed(base, now, spec_dir)
+    missing = tmp_path / "missing.toml"
+    with pytest.raises(qqtc.SpecError, match="does not match its spec"):
+        qqtc.promoted_changed(missing, now, spec_dir)
+
+
+def test_promoted_changed_without_base_lists_pins_while_the_spec_is_ahead(spec_dir, tmp_path, monkeypatch):
+    # A revision bump lands before its build is promoted: the roller still lists every pin.
+    monkeypatch.setattr(qqtc, "load_repo_config", lambda path=None: REPO_CFG)
+    now = tmp_path / "now.toml"
+    qqtc.promote(staged_record(), now, spec_dir, REPO_CFG)
+    spec = spec_dir / "demo" / "toolchain.toml"
+    text = spec.read_text()
+    assert "revision = 1" in text
+    spec.write_text(text.replace("revision = 1", "revision = 2"))
+    listed = qqtc.promoted_changed(None, now, spec_dir)
+    assert [(e["name"], e["revision"]) for e in listed] == [("demo", 1)]
+    # The gate, which has a base, still refuses a newly promoted pin that lags its spec.
+    with pytest.raises(qqtc.SpecError, match="promoted revision 1 does not match its spec"):
+        qqtc.promoted_changed(tmp_path / "missing.toml", now, spec_dir)
+
+
+def test_cli_promoted_changed_without_base_lists_pins_while_the_spec_is_ahead(spec_dir, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(qqtc, "load_repo_config", lambda path=None: REPO_CFG)
+    now = tmp_path / "now.toml"
+    qqtc.promote(staged_record(), now, spec_dir, REPO_CFG)
+    spec = spec_dir / "demo" / "toolchain.toml"
+    spec.write_text(spec.read_text().replace("revision = 1", "revision = 2"))
+    real = qqtc.promoted_changed
+    monkeypatch.setattr(qqtc, "promoted_changed", lambda base: real(base, now, spec_dir))
+    assert qqtc.main(["promoted-changed"]) == 0
+    assert [e["name"] for e in json.loads(capsys.readouterr().out)] == ["demo"]
 
 
 def test_cli_promote_reads_stdin(spec_dir, tmp_path, monkeypatch, capsys):
