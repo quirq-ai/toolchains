@@ -429,3 +429,83 @@ def test_validate_reports_a_broken_promoted_file(spec_dir, tmp_path):
     promoted.write_text('schema = "quirq-toolchains-promoted/1"\n[[toolchain]]\nname = "demo"\n')
     problems = qqtc.validate(spec_dir, cfg, promoted)
     assert len(problems) == 1 and "missing key" in problems[0]
+
+
+# --- reproducibility (V1-TCH-01) -------------------------------------------------------------
+
+NONDETERMINISTIC_SH = BUILD_SH + 'date +%s%N > "$QQ_PREFIX/share/stamp"\n'
+
+
+def declare_deterministic(spec_dir: Path, name: str = "demo") -> None:
+    path = spec_dir / name / "toolchain.toml"
+    path.write_text(path.read_text().replace('script = "build.sh"', 'script = "build.sh"\ndeterministic = true'))
+
+
+def test_deterministic_must_be_a_bool(spec_dir):
+    path = spec_dir / "demo" / "toolchain.toml"
+    path.write_text(path.read_text().replace('script = "build.sh"', 'script = "build.sh"\ndeterministic = "yes"'))
+    with pytest.raises(qqtc.SpecError, match="deterministic must be true or false"):
+        qqtc.load_spec("demo", spec_dir)
+
+
+def test_build_sets_source_date_epoch(tmp_path, fake_download):
+    d = tmp_path / "toolchains"
+    write_spec(d, script=BUILD_SH + 'echo "$SOURCE_DATE_EPOCH" > "$QQ_PREFIX/share/epoch"\n')
+    qqtc.build("demo", tmp_path / "out", d)
+    root = tmp_path / "root"
+    qqtc.unpack(tmp_path / "out" / "demo-1.2.3-r1-linux-x86_64.tar.gz", root)
+    assert (root / "share" / "epoch").read_text().strip() == str(qqtc.PACK_EPOCH)
+
+
+def test_reproduce_matches_a_deterministic_build(spec_dir, tmp_path, fake_download, capsys):
+    declare_deterministic(spec_dir)
+    qqtc.build("demo", tmp_path / "first", spec_dir)
+    result = qqtc.reproduce("demo", tmp_path / "first", tmp_path / "second", spec_dir)
+    assert result["reproduced"] and result["declared_deterministic"] and result["differences"] == 0
+    assert json.loads((tmp_path / "second" / "demo.reproduce.json").read_text()) == result
+
+
+def test_reproduce_names_what_differs(tmp_path, fake_download):
+    d = tmp_path / "toolchains"
+    write_spec(d, script=NONDETERMINISTIC_SH)
+    qqtc.build("demo", tmp_path / "first", d)
+    result = qqtc.reproduce("demo", tmp_path / "first", tmp_path / "second", d)
+    assert not result["reproduced"] and not result["declared_deterministic"]
+    assert result["examples"] == ["differs (content): share/stamp"]
+
+
+def test_cli_reproduce_fails_only_when_declared(tmp_path, fake_download, monkeypatch, capsys):
+    d = tmp_path / "toolchains"
+    write_spec(d, script=NONDETERMINISTIC_SH)
+    monkeypatch.setattr(qqtc, "SPEC_DIR", d)
+    qqtc.build("demo", tmp_path / "first", d)
+    assert qqtc.main(["reproduce", "demo", "--against", str(tmp_path / "first"), "--out", str(tmp_path / "s1")]) == 0
+    assert "NOT REPRODUCED demo" in capsys.readouterr().out
+    declare_deterministic(d)
+    assert qqtc.main(["reproduce", "demo", "--against", str(tmp_path / "first"), "--out", str(tmp_path / "s2")]) == 1
+    out = capsys.readouterr().out
+    assert "FAIL demo" in out and "share/stamp" in out
+
+
+def test_reproduce_refuses_a_tampered_first_build(spec_dir, tmp_path, fake_download):
+    qqtc.build("demo", tmp_path / "first", spec_dir)
+    tarball = tmp_path / "first" / "demo-1.2.3-r1-linux-x86_64.tar.gz"
+    tarball.write_bytes(tarball.read_bytes() + b"x")
+    with pytest.raises(qqtc.SpecError, match="does not match the tarball"):
+        qqtc.reproduce("demo", tmp_path / "first", tmp_path / "second", spec_dir)
+
+
+def test_diff_lists_added_removed_and_changed_entries(tmp_path):
+    def tree(root: Path, files: dict) -> Path:
+        for rel, text in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text)
+        return root
+    a, b = tmp_path / "a.tar.gz", tmp_path / "b.tar.gz"
+    qqtc.pack(tree(tmp_path / "ta", {"same": "1", "changed": "x", "gone": "1"}), a)
+    qqtc.pack(tree(tmp_path / "tb", {"same": "1", "changed": "y", "new": "1"}), b)
+    (tmp_path / "tb" / "same").chmod(0o755)
+    qqtc.pack(tmp_path / "tb", b)
+    assert qqtc.diff_tarballs(a, b) == [
+        "differs (content): changed", "only in first: gone", "only in second: new", "differs (mode): same"]
+    assert qqtc.diff_tarballs(a, a) == []

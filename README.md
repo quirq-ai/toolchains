@@ -16,6 +16,12 @@ digest, never by a moving version.
 - **Staging.** A change to a toolchain's spec is built in CI and pushed with a `staging-…` tag.
 - **Promotion.** A reviewed PR moves the staged digest into `promoted.toml`. That file is what the
   roller reads to update pins in product repos.
+- **Reproducibility (V1-TCH-01).** `build`'s `reproduce` job builds every toolchain a second time,
+  on another runner, and compares the digests (`qqtc reproduce`). A toolchain whose spec sets
+  `[build] deterministic = true` fails the check unless both builds are the same bytes; for the
+  others the result and the entries that differ (`qqtc diff`) are reported in the run summary, so
+  one can be shown reproducible before it is declared. Builds run with `SOURCE_DATE_EPOCH` set to
+  the pack time. Node is declared deterministic; Python is not yet.
 
 ## Adding or moving a toolchain
 
@@ -49,6 +55,7 @@ Plan and all v0 items: [quirq-ai/infra-config](https://github.com/quirq-ai/infra
 | V0-TCH-01 | Python toolchain (CPython 3.14.8) | #2, #5 | Built by CI, promoted by digest; xo-space's suite passes on it in CI (1713 collected; an independent run on 3.14.8 got 1705 passed, 8 skipped) and its route parity check passes. xo-space's `infra/repo.toml` now pins this digest. |
 | V0-TCH-02 | Node.js 24.21.0 LTS and pnpm 11.28.2 | #3, #5 | Built and promoted by digest; innernet installs, typechecks and builds with it in CI, and innernet's `infra/repo.toml` now pins this digest. |
 | V0-TCH-03 | Staging and promotion | #4, #5 | Promotion PR #5 passed the promotion gate and landed. gate's apply at 6610664 turned on this repo's ruleset and merge queue (V0-ORG-03); no promotion has landed through the queue since, and `promotion-gate` is not a required check yet. |
+| V1-TCH-01 | Reproducibility check | this PR | Node 24.21.0 rebuilt in a cloud session gave `sha256:8c0ab89a…2d01`, the same bytes as the promoted digest CI built in October, and CI's second-runner rebuild must match. Python's result is reported, not yet required. |
 
 Promoted pins live in [`promoted.toml`](promoted.toml); the roller (V0-ROL-01) reads them from there.
 
