@@ -40,7 +40,7 @@ commands = [
 # the done-when "xo-space builds with it". Move `commit` deliberately, like any pin.
 [[consumer]]
 repo = "https://github.com/quirq-ai/xo-space"
-commit = "c3cea98c8e70479b1f0cb8f871e28f8f6ee5a4f6"
+commit = "3bb8687307144ab604723e7c13f49753b22dc0e0"   # #239 pins its inbox tests to their fixture date; at c3cea98 two of them read the real clock and fail by 2026-12-28
 commands = [
   "python3 -m venv venv",
   "venv/bin/python -m pip install --quiet -r requirements.txt -r requirements-dev.txt",
