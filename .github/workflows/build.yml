@@ -81,8 +81,60 @@ jobs:
           python tools/qqtc.py unpack out/*.tar.gz "$RUNNER_TEMP/root"
           python tools/qqtc.py smoke "$QQ_NAME" "$RUNNER_TEMP/root"
 
-  publish:
+  # V1-TCH-01: build every toolchain again on a second runner and compare digests. A toolchain
+  # whose spec says `[build] deterministic = true` fails here unless both builds are the same
+  # bytes; any other one is reported, so it can be shown reproducible before it is declared.
+  # Read-only, and nothing it builds is published: publish takes the build job's bytes.
+  reproduce:
     needs: [plan, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        name: ${{ fromJSON(needs.plan.outputs.names) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      QQ_NAME: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - name: Install build packages
+        run: |
+          python tools/qqtc.py ci-config "$QQ_NAME" > "$RUNNER_TEMP/ci-config.json"
+          pkgs=$(jq -r '.apt_packages // [] | join(" ")' "$RUNNER_TEMP/ci-config.json")
+          if [ -n "$pkgs" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends $pkgs
+          fi
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: toolchain-${{ matrix.name }}
+          path: first
+      - name: Rebuild and compare
+        run: |
+          status=0
+          python tools/qqtc.py reproduce "$QQ_NAME" --against first --out second || status=$?
+          if [ -f "second/$QQ_NAME.reproduce.json" ]; then
+            {
+              echo "### Reproducibility: \`$QQ_NAME\`"
+              echo
+              echo '```json'
+              cat "second/$QQ_NAME.reproduce.json"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
+  publish:
+    # reproduce is a need: a toolchain declared deterministic whose second build differs is never
+    # staged (V1-TCH-01). The others report differences there and do not block.
+    needs: [plan, build, reproduce]
     # Only main is ever staged, so every staged artifact was built from a commit on main.
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     strategy:

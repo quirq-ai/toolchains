@@ -11,7 +11,12 @@ Standard library only, so it runs on a bare runner or a fresh machine.
     qqtc smoke NAME ROOT               run NAME's smoke commands in an unpacked toolchain
     qqtc consumers NAME ROOT --work W  build NAME's pinned consumer repos with the toolchain
     qqtc promote NAME --record FILE    record a staged build as NAME's promoted pin
-    qqtc promoted-changed --base FILE  print the promoted entries that differ from FILE, as JSON
+    qqtc promoted-changed [--base FILE]
+                                       print the promoted entries that differ from FILE, as JSON
+                                       (no base: every pin, even while its spec is a revision ahead)
+    qqtc reproduce NAME --against DIR --out DIR
+                                       build NAME again and compare it with an earlier build
+    qqtc diff A.tar.gz B.tar.gz        list the entries that differ between two toolchain tarballs
 
 A toolchain lives in toolchains/<name>/ as toolchain.toml plus a build script. `build` writes
 <name>-<version>-r<revision>-<platform>.tar.gz and <name>.record.json; publishing the tarball
@@ -136,7 +141,9 @@ def load_spec(name: str, spec_dir: Path = SPEC_DIR) -> dict:
 
     build = spec.get("build")
     _require(isinstance(build, dict), where, "missing [build] table")
-    _check_keys(build, {"script", *BACKENDS}, f"{where} [build]")
+    _check_keys(build, {"script", "deterministic", *BACKENDS}, f"{where} [build]")
+    _require(isinstance(build.get("deterministic", False), bool), where,
+             "[build].deterministic must be true or false")
     gh = build.get("github", {})
     w = f"{where} [build.github]"
     _require(isinstance(gh, dict), w, "must be a table")
@@ -282,11 +289,19 @@ def promote(record: dict, path: Path = PROMOTED, spec_dir: Path = SPEC_DIR, cfg:
 
 
 def promoted_changed(base: Path | None, path: Path = PROMOTED, spec_dir: Path = SPEC_DIR) -> list[dict]:
-    """Entries that are new or different compared with base (an older promoted.toml, or None)."""
+    """Entries that are new or different compared with base (an older promoted.toml, or None).
+
+    With a base (the promotion gate), a changed entry must match its spec as it is now. With no
+    base (a roller listing every promoted pin), the spec may already be ahead of what is promoted,
+    for example a revision bump whose build is not promoted yet, so the pins are listed as they
+    are and not checked against the spec.
+    """
     cfg = load_repo_config()
     now = load_promoted(path, cfg, spec_dir)
     before = load_promoted(base, cfg, spec_dir) if base and base.exists() and base.stat().st_size else {}
     changed = [e for n, e in sorted(now.items()) if before.get(n) != e]
+    if base is None:
+        return changed
     for e in changed:
         spec = load_spec(e["name"], spec_dir)["toolchain"]
         for k in ("version", "revision", "platform"):
@@ -386,13 +401,21 @@ def unpack(tarball: Path, dest: Path) -> None:
 def build(name: str, out: Path, spec_dir: Path = SPEC_DIR) -> dict:
     spec = load_spec(name, spec_dir)
     out.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix=f"qqtc-{name}-"))
+    # The same work path on every machine: compilers embed source and build paths in what they
+    # write (debug info, sysconfig data), so a random temp dir alone makes two builds differ.
+    work = Path(tempfile.gettempdir()) / f"qqtc-build-{name}"
+    if work.is_symlink() or work.is_file():
+        work.unlink()
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(mode=0o700)
     sources, scratch, prefix = work / "sources", work / "work", work / "prefix"
     scratch.mkdir()
     prefix.mkdir()
     fetch_sources(spec, sources)
+    # SOURCE_DATE_EPOCH: compilers and packagers that honour it embed this fixed time instead of
+    # the build's, one of the things a reproducible build needs (see `reproduce`).
     env = dict(os.environ, QQ_SOURCES=str(sources), QQ_WORK=str(scratch), QQ_PREFIX=str(prefix),
-               QQ_VERSION=spec["toolchain"]["version"], QQ_NAME=name)
+               QQ_VERSION=spec["toolchain"]["version"], QQ_NAME=name, SOURCE_DATE_EPOCH=str(PACK_EPOCH))
     script = spec_dir / name / spec["build"]["script"]
     subprocess.run(["bash", str(script)], env=env, check=True)
 
@@ -454,6 +477,79 @@ def consumers(name: str, root: Path, work: Path, spec_dir: Path = SPEC_DIR) -> N
             _run_shell(cmd, repo_dir, env)
 
 
+# --- reproducibility (V1-TCH-01) -------------------------------------------------------------
+
+
+def _entries(tarball: Path) -> dict[str, tuple]:
+    """Every member of a toolchain tarball: its type, mode, link target and content digest."""
+    out = {}
+    with tarfile.open(tarball, "r:gz") as tar:
+        for ti in tar:
+            digest = ""
+            if ti.isreg():
+                h = hashlib.sha256()
+                f = tar.extractfile(ti)
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+                digest = h.hexdigest()
+            kind = "file" if ti.isreg() else "dir" if ti.isdir() else "symlink" if ti.issym() \
+                else "hardlink" if ti.islnk() else "other"
+            out[ti.name] = (kind, oct(ti.mode), ti.linkname, digest)
+    return out
+
+
+def diff_tarballs(a: Path, b: Path) -> list[str]:
+    """What differs between two toolchain tarballs, one line per entry, sorted by path."""
+    ea, eb = _entries(a), _entries(b)
+    lines = []
+    for name in sorted(ea.keys() | eb.keys()):
+        if name not in eb:
+            lines.append(f"only in first: {name}")
+        elif name not in ea:
+            lines.append(f"only in second: {name}")
+        elif ea[name] != eb[name]:
+            fields = [label for label, x, y in zip(("type", "mode", "link", "content"), ea[name], eb[name])
+                      if x != y]
+            lines.append(f"differs ({', '.join(fields)}): {name}")
+    if not lines and sha256_file(a) != sha256_file(b):
+        lines.append("same entries, different bytes: member order or tar/gzip headers differ")
+    return lines
+
+
+def reproduce(name: str, against: Path, out: Path, spec_dir: Path = SPEC_DIR, limit: int = 50) -> dict:
+    """Build NAME again into OUT and compare it with the build in AGAINST (its tarball and record).
+
+    The result says whether the two builds are the same bytes. A toolchain whose spec sets
+    `[build] deterministic = true` must reproduce; for any other one a mismatch is reported but
+    is not an error, so a toolchain can be shown reproducible before it is declared so.
+    """
+    spec = load_spec(name, spec_dir)
+    record_path = against / f"{name}.record.json"
+    try:
+        first = json.loads(record_path.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        raise SpecError(f"{record_path}: cannot read the first build's record: {e}") from None
+    first_tar = against / str(first.get("file", ""))
+    _require(FILENAME_RE.match(str(first.get("file", ""))) is not None and first_tar.is_file(),
+             str(record_path), "names no tarball next to it")
+    _require(sha256_file(first_tar) == first.get("layer_sha256"), str(record_path),
+             "layer_sha256 does not match the tarball beside it")
+    second = build(name, out, spec_dir)
+    same = second["layer_sha256"] == first["layer_sha256"]
+    differences = [] if same else diff_tarballs(first_tar, out / second["file"])
+    result = {
+        "name": name,
+        "declared_deterministic": bool(spec["build"].get("deterministic", False)),
+        "reproduced": same,
+        "first": first["layer_sha256"],
+        "second": second["layer_sha256"],
+        "differences": len(differences),
+        "examples": differences[:limit],
+    }
+    (out / f"{name}.reproduce.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    return result
+
+
 # --- CLI -------------------------------------------------------------------------------------
 
 
@@ -482,6 +578,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--record", required=True, help="staged record JSON file, or - for stdin")
     p = sub.add_parser("promoted-changed")
     p.add_argument("--base", type=Path, help="promoted.toml before the change (missing or empty: none)")
+    p = sub.add_parser("reproduce")
+    p.add_argument("name")
+    p.add_argument("--against", type=Path, required=True, help="directory with the first build's tarball and record")
+    p.add_argument("--out", type=Path, required=True)
+    p = sub.add_parser("diff")
+    p.add_argument("first", type=Path)
+    p.add_argument("second", type=Path)
     args = ap.parse_args(argv)
 
     try:
@@ -518,6 +621,27 @@ def main(argv: list[str] | None = None) -> int:
             print(f"promoted {entry['name']} {entry['version']}-r{entry['revision']}: {entry['ref']}")
         elif args.cmd == "promoted-changed":
             print(json.dumps(promoted_changed(args.base)))
+        elif args.cmd == "reproduce":
+            r = reproduce(args.name, args.against.resolve(), args.out.resolve(), SPEC_DIR)
+            if r["reproduced"]:
+                print(f"REPRODUCED {r['name']}: both builds are sha256:{r['second']}")
+                return 0
+            for line in r["examples"]:
+                print(f"  {line}")
+            more = r["differences"] - len(r["examples"])
+            print(f"{'FAIL' if r['declared_deterministic'] else 'NOT REPRODUCED'} {r['name']}:"
+                  f" sha256:{r['first']} then sha256:{r['second']}, {r['differences']} entries differ"
+                  f"{f' ({more} more not shown)' if more > 0 else ''}")
+            if r["declared_deterministic"]:
+                return 1
+            print(f"{r['name']} is not declared deterministic ([build] deterministic = true), so this"
+                  " is reported, not failed")
+        elif args.cmd == "diff":
+            lines = diff_tarballs(args.first, args.second)
+            for line in lines:
+                print(line)
+            print(f"{len(lines)} entries differ" if lines else "identical")
+            return 1 if lines else 0
     except SpecError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

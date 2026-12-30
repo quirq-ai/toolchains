@@ -5,7 +5,7 @@
 [toolchain]
 name = "python"
 version = "3.14.8"        # latest stable on 2026-10-03; 3.15.0 is due 2026-10-09 (PEP 790)
-revision = 1
+revision = 2              # 2: built in a fixed work path, so its bytes reproduce (V1-TCH-01)
 platform = "linux-x86_64"
 description = "CPython, built by CI from the python.org source release."
 
@@ -17,6 +17,7 @@ sha256 = "c2215904f02b175596dc49351585104f4bc20341e1c47378b26a2c274360ce73"
 
 [build]
 script = "build.sh"
+deterministic = true     # built from source in a fixed work path: two runners gave the same layer (qqtc reproduce, V1-TCH-01)
 [build.github]
 apt_packages = [
   "build-essential", "pkg-config", "libssl-dev", "libffi-dev", "zlib1g-dev", "libbz2-dev",
@@ -40,7 +41,7 @@ commands = [
 # the done-when "xo-space builds with it". Move `commit` deliberately, like any pin.
 [[consumer]]
 repo = "https://github.com/quirq-ai/xo-space"
-commit = "c3cea98c8e70479b1f0cb8f871e28f8f6ee5a4f6"
+commit = "3bb8687307144ab604723e7c13f49753b22dc0e0"   # #239 pins its inbox tests to their fixture date; at c3cea98 two of them read the real clock and fail by 2026-12-28
 commands = [
   "python3 -m venv venv",
   "venv/bin/python -m pip install --quiet -r requirements.txt -r requirements-dev.txt",

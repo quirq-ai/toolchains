@@ -25,6 +25,7 @@ sha256 = "30d4099fa03b9ba1124d81527808b1e4d8e719aeb0ddfe169426df3c4a038a5f"
 
 [build]
 script = "build.sh"
+deterministic = true     # a repack of upstream binaries: two builds give the same bytes (qqtc reproduce, V1-TCH-01)
 [build.github]
 
 [smoke]

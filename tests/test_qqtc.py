@@ -5,6 +5,7 @@ import io
 import json
 import sys
 import tarfile
+import tempfile
 import textwrap
 from pathlib import Path
 
@@ -383,8 +384,41 @@ def test_promoted_changed_rejects_a_pin_that_disagrees_with_its_spec(spec_dir, t
     now = tmp_path / "now.toml"
     qqtc.promote(staged_record(), now, spec_dir, REPO_CFG)
     now.write_text(now.read_text().replace('version = "1.2.3"', 'version = "1.2.2"'))
+    base = tmp_path / "base.toml"
+    base.write_text("")
     with pytest.raises(qqtc.SpecError, match="does not match its spec"):
-        qqtc.promoted_changed(None, now, spec_dir)
+        qqtc.promoted_changed(base, now, spec_dir)
+    missing = tmp_path / "missing.toml"
+    with pytest.raises(qqtc.SpecError, match="does not match its spec"):
+        qqtc.promoted_changed(missing, now, spec_dir)
+
+
+def test_promoted_changed_without_base_lists_pins_while_the_spec_is_ahead(spec_dir, tmp_path, monkeypatch):
+    # A revision bump lands before its build is promoted: the roller still lists every pin.
+    monkeypatch.setattr(qqtc, "load_repo_config", lambda path=None: REPO_CFG)
+    now = tmp_path / "now.toml"
+    qqtc.promote(staged_record(), now, spec_dir, REPO_CFG)
+    spec = spec_dir / "demo" / "toolchain.toml"
+    text = spec.read_text()
+    assert "revision = 1" in text
+    spec.write_text(text.replace("revision = 1", "revision = 2"))
+    listed = qqtc.promoted_changed(None, now, spec_dir)
+    assert [(e["name"], e["revision"]) for e in listed] == [("demo", 1)]
+    # The gate, which has a base, still refuses a newly promoted pin that lags its spec.
+    with pytest.raises(qqtc.SpecError, match="promoted revision 1 does not match its spec"):
+        qqtc.promoted_changed(tmp_path / "missing.toml", now, spec_dir)
+
+
+def test_cli_promoted_changed_without_base_lists_pins_while_the_spec_is_ahead(spec_dir, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(qqtc, "load_repo_config", lambda path=None: REPO_CFG)
+    now = tmp_path / "now.toml"
+    qqtc.promote(staged_record(), now, spec_dir, REPO_CFG)
+    spec = spec_dir / "demo" / "toolchain.toml"
+    spec.write_text(spec.read_text().replace("revision = 1", "revision = 2"))
+    real = qqtc.promoted_changed
+    monkeypatch.setattr(qqtc, "promoted_changed", lambda base: real(base, now, spec_dir))
+    assert qqtc.main(["promoted-changed"]) == 0
+    assert [e["name"] for e in json.loads(capsys.readouterr().out)] == ["demo"]
 
 
 def test_cli_promote_reads_stdin(spec_dir, tmp_path, monkeypatch, capsys):
@@ -429,3 +463,96 @@ def test_validate_reports_a_broken_promoted_file(spec_dir, tmp_path):
     promoted.write_text('schema = "quirq-toolchains-promoted/1"\n[[toolchain]]\nname = "demo"\n')
     problems = qqtc.validate(spec_dir, cfg, promoted)
     assert len(problems) == 1 and "missing key" in problems[0]
+
+
+# --- reproducibility (V1-TCH-01) -------------------------------------------------------------
+
+NONDETERMINISTIC_SH = BUILD_SH + 'date +%s%N > "$QQ_PREFIX/share/stamp"\n'
+
+
+def declare_deterministic(spec_dir: Path, name: str = "demo") -> None:
+    path = spec_dir / name / "toolchain.toml"
+    path.write_text(path.read_text().replace('script = "build.sh"', 'script = "build.sh"\ndeterministic = true'))
+
+
+def test_deterministic_must_be_a_bool(spec_dir):
+    path = spec_dir / "demo" / "toolchain.toml"
+    path.write_text(path.read_text().replace('script = "build.sh"', 'script = "build.sh"\ndeterministic = "yes"'))
+    with pytest.raises(qqtc.SpecError, match="deterministic must be true or false"):
+        qqtc.load_spec("demo", spec_dir)
+
+
+def test_build_sets_source_date_epoch(tmp_path, fake_download):
+    d = tmp_path / "toolchains"
+    write_spec(d, script=BUILD_SH + 'echo "$SOURCE_DATE_EPOCH" > "$QQ_PREFIX/share/epoch"\n')
+    qqtc.build("demo", tmp_path / "out", d)
+    root = tmp_path / "root"
+    qqtc.unpack(tmp_path / "out" / "demo-1.2.3-r1-linux-x86_64.tar.gz", root)
+    assert (root / "share" / "epoch").read_text().strip() == str(qqtc.PACK_EPOCH)
+
+
+def test_build_uses_the_same_work_path_every_time(tmp_path, fake_download):
+    # Compilers embed build paths, so a random work dir would make two builds differ (V1-TCH-01).
+    d = tmp_path / "toolchains"
+    write_spec(d, script=BUILD_SH + 'echo "$QQ_PREFIX" > "$QQ_PREFIX/share/prefix"\n')
+    seen = []
+    for run in ("one", "two"):
+        qqtc.build("demo", tmp_path / run, d)
+        root = tmp_path / f"root-{run}"
+        qqtc.unpack(tmp_path / run / "demo-1.2.3-r1-linux-x86_64.tar.gz", root)
+        seen.append((root / "share" / "prefix").read_text().strip())
+    assert seen[0] == seen[1] == str(Path(tempfile.gettempdir()) / "qqtc-build-demo" / "prefix")
+
+
+def test_reproduce_matches_a_deterministic_build(spec_dir, tmp_path, fake_download, capsys):
+    declare_deterministic(spec_dir)
+    qqtc.build("demo", tmp_path / "first", spec_dir)
+    result = qqtc.reproduce("demo", tmp_path / "first", tmp_path / "second", spec_dir)
+    assert result["reproduced"] and result["declared_deterministic"] and result["differences"] == 0
+    assert json.loads((tmp_path / "second" / "demo.reproduce.json").read_text()) == result
+
+
+def test_reproduce_names_what_differs(tmp_path, fake_download):
+    d = tmp_path / "toolchains"
+    write_spec(d, script=NONDETERMINISTIC_SH)
+    qqtc.build("demo", tmp_path / "first", d)
+    result = qqtc.reproduce("demo", tmp_path / "first", tmp_path / "second", d)
+    assert not result["reproduced"] and not result["declared_deterministic"]
+    assert result["examples"] == ["differs (content): share/stamp"]
+
+
+def test_cli_reproduce_fails_only_when_declared(tmp_path, fake_download, monkeypatch, capsys):
+    d = tmp_path / "toolchains"
+    write_spec(d, script=NONDETERMINISTIC_SH)
+    monkeypatch.setattr(qqtc, "SPEC_DIR", d)
+    qqtc.build("demo", tmp_path / "first", d)
+    assert qqtc.main(["reproduce", "demo", "--against", str(tmp_path / "first"), "--out", str(tmp_path / "s1")]) == 0
+    assert "NOT REPRODUCED demo" in capsys.readouterr().out
+    declare_deterministic(d)
+    assert qqtc.main(["reproduce", "demo", "--against", str(tmp_path / "first"), "--out", str(tmp_path / "s2")]) == 1
+    out = capsys.readouterr().out
+    assert "FAIL demo" in out and "share/stamp" in out
+
+
+def test_reproduce_refuses_a_tampered_first_build(spec_dir, tmp_path, fake_download):
+    qqtc.build("demo", tmp_path / "first", spec_dir)
+    tarball = tmp_path / "first" / "demo-1.2.3-r1-linux-x86_64.tar.gz"
+    tarball.write_bytes(tarball.read_bytes() + b"x")
+    with pytest.raises(qqtc.SpecError, match="does not match the tarball"):
+        qqtc.reproduce("demo", tmp_path / "first", tmp_path / "second", spec_dir)
+
+
+def test_diff_lists_added_removed_and_changed_entries(tmp_path):
+    def tree(root: Path, files: dict) -> Path:
+        for rel, text in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text)
+        return root
+    a, b = tmp_path / "a.tar.gz", tmp_path / "b.tar.gz"
+    qqtc.pack(tree(tmp_path / "ta", {"same": "1", "changed": "x", "gone": "1"}), a)
+    qqtc.pack(tree(tmp_path / "tb", {"same": "1", "changed": "y", "new": "1"}), b)
+    (tmp_path / "tb" / "same").chmod(0o755)
+    qqtc.pack(tmp_path / "tb", b)
+    assert qqtc.diff_tarballs(a, b) == [
+        "differs (content): changed", "only in first: gone", "only in second: new", "differs (mode): same"]
+    assert qqtc.diff_tarballs(a, a) == []
